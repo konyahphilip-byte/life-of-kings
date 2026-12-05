@@ -7,6 +7,10 @@ permissions:
   contents: read
 jobs:
   browser:
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [core, layout, recovery]
     runs-on: ubuntu-24.04
     timeout-minutes: 12
     steps:
@@ -18,12 +22,17 @@ jobs:
       - run: npm ci --include=dev --ignore-scripts --no-audit --no-fund
       - run: npm run build
       - run: npx --no-install playwright install --with-deps chromium
-      - run: node scripts/test-navigation-browser.mjs
+      - if: matrix.part == 'core'
+        run: node scripts/test-navigation-browser.mjs
       - run: node scripts/test-bag-safety-browser.mjs
+        env:
+          BAG_SAFETY_PART: ${{ matrix.part }}
+          BAG_SAFETY_OUTPUT: work/assignment-00a/browser/${{ matrix.part }}
+      - run: node scripts/test-bag-suite-reports.mjs work/assignment-00a/browser/${{ matrix.part }}/checks.json
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
-          name: navigation-browser
+          name: navigation-browser-${{ matrix.part }}
           path: |
             artifacts/navigation/
             work/assignment-00a/browser/

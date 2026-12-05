@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import {readBagPart,BAG_PART_COUNTS} from './bag-safety-plan.mjs';
+const part=readBagPart(process.env.BAG_SAFETY_PART);
 import {createServer} from 'node:http';
 import {mkdir,writeFile,statfs} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
@@ -231,6 +233,7 @@ async function runR5Matrix(){
 
 try{
  browser=await chromium.launch(process.platform==='darwin'?{executablePath:'/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'}:{});
+ if(part==='all'||part==='core'){
  await collectR5Regressions();
  // Reproduce both reported action failures before asserting, retaining the original measurements/screenshots.
  const originalActions=[];
@@ -306,7 +309,9 @@ try{
   }finally{await f.context.close();}
  }
 
- await runR5Matrix();
+ }
+ if(part==='all'||part==='layout')await runR5Matrix();
+ if(part==='all'||part==='recovery'){
  // Verify the existing app-shell worker rather than claiming all offline reloads are unsupported.
  for(const signedIn of [false,true]){
   const f=await setup({signedIn,serviceWorkers:'allow'});
@@ -344,6 +349,7 @@ try{
  // Short landscape: the whole drawer scrolls and every action remains reachable.
  const short=await setup({width:844,height:240});
  try{await short.page.goto(`${origin}/#settings`);await short.page.getByRole('heading',{name:'Settings',exact:true}).waitFor();const bag=await openBag(short.page);await bag.getByRole('button',{name:'Open EcoVibes ID'}).scrollIntoViewIfNeeded();assert(await bag.getByRole('button',{name:'Open EcoVibes ID'}).isVisible());await short.page.screenshot({path:`${output}/short-landscape.png`});checks.push({label:'short landscape actions reachable',passed:true});}finally{await short.context.close();}
+ }
 }catch(e){failures.push({name:e.name,message:e.message,stack:e.stack});}
-finally{await browser?.close();server.closeAllConnections();await new Promise(resolve=>server.close(resolve));try{await checkCapacity('after-browser');}catch(e){failures.push({name:e.name,message:e.message});}const report={passed:failures.length===0,checks,badgeMeasurements,actionMeasurements,r5Measurements,capacity,failures,scope:'Built desktop Chromium with synthetic identities and real browser offline mode. Not hosted, physical-device, genuine sign-in or durable checkout acceptance.'};await writeFile(`${output}/checks.json`,JSON.stringify(report,null,2));console.log(JSON.stringify(report,null,2));if(failures.length)process.exitCode=1;}
+finally{await browser?.close();server.closeAllConnections();await new Promise(resolve=>server.close(resolve));try{await checkCapacity('after-browser');}catch(e){failures.push({name:e.name,message:e.message});}if(checks.length!==BAG_PART_COUNTS[part])failures.push({name:'IncompleteCoverage',message:'Expected '+BAG_PART_COUNTS[part]+' checks for '+part+', received '+checks.length});const report={part,expectedChecks:BAG_PART_COUNTS[part],passed:failures.length===0,checks,badgeMeasurements,actionMeasurements,r5Measurements,capacity,failures,scope:'Built desktop Chromium with synthetic identities and real browser offline mode. Not hosted, physical-device, genuine sign-in or durable checkout acceptance.'};await writeFile(`${output}/checks.json`,JSON.stringify(report,null,2));console.log(JSON.stringify(report,null,2));if(failures.length)process.exitCode=1;}
 function infoLabel(width,theme){return `${width}px/${theme}: native modal, keyboard wrap/Escape/focus return, 44px targets, >=13px copy, >=4.5 contrast, no horizontal overflow`;}

@@ -25,7 +25,7 @@ describe('actual app navigation recovery',()=>{
   act(()=>{window.history.replaceState(null,'','/#profile');window.dispatchEvent(new PopStateEvent('popstate'));});expect(screen.queryByRole('heading',{name:'Share a moment'})).toBeNull();navigate('Create');fireEvent.click(screen.getByRole('button',{name:/Write a post/}));expect((screen.getByPlaceholderText('What’s on your mind?') as HTMLTextAreaElement).value).toBe('Unsent local draft');fireEvent.click(screen.getByRole('button',{name:'Close'}));expect(window.location.hash).toBe('#create');expect(screen.getByRole('button',{name:/List a product/})).toBeTruthy();
  });
  it('preserves the existing Create options and their real navigation',async()=>{
-  render(<App/>);navigate('Create');expect(await screen.findByRole('heading',{name:'Create'})).toBeTruthy();expect(screen.getByRole('button',{name:/Share a photo/})).toBeTruthy();fireEvent.click(screen.getByRole('button',{name:/List a product/}));expect(await screen.findByRole('heading',{name:'One account. Shared services.'})).toBeTruthy();
+  render(<App/>);navigate('Create');expect(await screen.findByRole('heading',{name:'Create'})).toBeTruthy();expect(screen.getByRole('button',{name:/Share a photo/})).toBeTruthy();await act(async()=>{fireEvent.click(screen.getByRole('button',{name:/List a product/}));await vi.dynamicImportSettled();});expect(await screen.findByRole('heading',{name:'One account. Shared services.'})).toBeTruthy();
  });
  it('shows an understandable unsupported destination instead of a blank page',async()=>{
   render(<App/>);navigate({screen:'unknown',secret:'must-not-display'});

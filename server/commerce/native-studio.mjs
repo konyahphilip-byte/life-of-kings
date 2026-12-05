@@ -296,13 +296,20 @@ export function createNativeStudio({ q, all, run, transaction, assert, now, id, 
     }
     if(suffix==='/products'&&method==='GET')return {products:await Promise.all((await all('SELECT product_id FROM m01_product_publication WHERE shop_id=? ORDER BY updated_at DESC LIMIT 100',shop.id)).map(p=>privateProduct(p.product_id)))};
     if(suffix==='/products'&&method==='POST'){
-     exact(body,['requestId',...fields]);uuid(body.requestId);const values=input(body);
-     const old=await q('SELECT product_id FROM m01_product_publication WHERE shop_id=? AND request_id=?',shop.id,body.requestId);
-     if(old)return {product:await privateProduct(old.product_id)};
+     exact(body,['requestId',...fields]);const requestId=uuid(body.requestId).toLowerCase(),values=input(body);
+     const requestHash=contentHash({operation:'m01.product.create.v1',actorId:ctx.user.id,shopId:shop.id,requestId,content:values});
+     // Historical rows deliberately have no reconstructed fingerprint: later edits are not creation evidence.
+     const old=await q('SELECT v.product_id,f.actor_id,f.request_hash FROM m01_product_publication v LEFT JOIN m01_product_create_requests f ON f.product_id=v.product_id WHERE v.shop_id=? AND lower(CAST(v.request_id AS TEXT))=?',shop.id,requestId);
+     if(old){
+      assert(old.actor_id===ctx.user.id&&old.request_hash===requestHash,409,'product_retry_changed','This retry cannot be verified against the original creator and content. Open My Inventory to inspect the saved draft.');
+      return {product:await privateProduct(old.product_id)};
+     }
      const productId=id();
      await run("INSERT INTO products(id,seller_id,name,description,category,currency,price_minor,stock,variants_json,fulfillment_type,status,image_url,created_at,updated_at) VALUES(?,?,?,?,?,'GHS',?,?,?,'own_inventory','paused',?,?,?)",productId,shop.owner_id,values.title,values.description,values.categoryId,values.priceMinor,values.stock,JSON.stringify(values.variants),values.gallery[0]?'/social/assets/'+values.gallery[0].assetId:null,now(),now());
-     await run('INSERT INTO m01_product_publication(product_id,shop_id,availability,collection_name,created_by,request_id,updated_at) VALUES(?,?,?,?,?,?,?)',productId,shop.id,values.availability,values.collection,ctx.user.id,body.requestId,now());
-     await saveMedia(productId,shop.id,values.gallery);return {product:await privateProduct(productId)};
+     await run('INSERT INTO m01_product_publication(product_id,shop_id,availability,collection_name,created_by,request_id,updated_at) VALUES(?,?,?,?,?,?,?)',productId,shop.id,values.availability,values.collection,ctx.user.id,requestId,now());
+     await saveMedia(productId,shop.id,values.gallery);
+     await run('INSERT INTO m01_product_create_requests(shop_id,request_id,actor_id,product_id,request_hash,created_at) VALUES(?,?,?,?,?,?)',shop.id,requestId,ctx.user.id,productId,requestHash,now());
+     return {product:await privateProduct(productId)};
     }
     if(suffix==='/photos'&&method==='POST'){
      exact(body,['mimeType','data','rightsConfirmed']);assert(body.rightsConfirmed===true,400,'photo_rights_required','Confirm that you may use this photo.');
