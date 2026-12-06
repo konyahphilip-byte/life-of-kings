@@ -21,7 +21,7 @@ const child = spawn(process.execPath, ['server/index.mjs'], {
   stdio: ['ignore','pipe','pipe'],
 });
 child.stdout.on('data', part => { logs += part; }); child.stderr.on('data', part => { logs += part; });
-let db;
+let db,quotaDb;
 let checks = 0;
 async function request(path, {method = 'GET', account, body, csrf = true, requestOrigin = origin} = {}) {
   const response = await fetch(`${origin}/api/v1${path}`, { method, signal: AbortSignal.timeout(5000), headers: {
@@ -74,9 +74,10 @@ function conversationSnapshot(jobId) {
     events: db.prepare("SELECT * FROM domain_events WHERE event_type='MESSAGE_SENT' ORDER BY id").all(),
     audit: db.prepare("SELECT * FROM audit_logs WHERE action='MESSAGE_SENT' ORDER BY id").all(),
     notifications: db.prepare("SELECT * FROM notifications WHERE type='message' ORDER BY id").all(),
-    limits: db.prepare('SELECT * FROM rate_limit_buckets ORDER BY bucket_key').all(),
+    limits: quotaDb.prepare('SELECT * FROM rate_limit_buckets ORDER BY bucket_key').all(),
   };
 }
+const businessEffects = snapshot => { const {limits,...effects}=snapshot; return effects; };
 const act = (jobId, action, account, body = {}) => ({path: `/jobs/${jobId}/${action}`, options: {method: 'POST', account, body}});
 async function transition(jobId, action, account, status = 200, body = {}) {
   const call = act(jobId, action, account, body);
@@ -92,7 +93,7 @@ try {
     await delay(100);
   }
   assert(ready, `Isolated API did not start: ${logs}`);
-  db = new DatabaseSync(dbPath);
+  db = new DatabaseSync(dbPath);quotaDb = new DatabaseSync(dbPath+'.limits.sqlite');
   customer = await signup('jobs.customer'); provider = await signup('jobs.provider');
   outsider = await signup('jobs.outsider'); staff = await signup('jobs.staff');
   db.prepare("INSERT INTO staff_access(user_id,staff_role,created_at) VALUES(?,'support_staff',?)").run(staff.id,new Date().toISOString());
@@ -240,8 +241,11 @@ try {
     ['message_insert',"CREATE TRIGGER fail_message_insert BEFORE INSERT ON job_messages BEGIN SELECT RAISE(ABORT,'Synthetic message insert failure'); END"],
   ]) {
     db.exec(sql);
+    const failedBucket=createHash('sha256').update('ecovibes:rate-limit:job-message:'+customer.id).digest('hex');
+    const usedBefore=quotaDb.prepare('SELECT hits FROM rate_limit_buckets WHERE bucket_key=?').get(failedBucket)?.hits||0;
     await expect(messagePath,send,500);
-    assert.deepEqual(conversationSnapshot(conversation),beforeMessage,`Failed ${name} must roll back the whole send`); checks++;
+    assert.deepEqual(businessEffects(conversationSnapshot(conversation)),businessEffects(beforeMessage),`Failed ${name} must roll back every business effect`);
+    assert.equal(quotaDb.prepare('SELECT hits FROM rate_limit_buckets WHERE bucket_key=?').get(failedBucket).hits,usedBefore+1,'Failed business work cannot erase its admission'); checks++;
     db.exec(`DROP TRIGGER fail_${name}`);
   }
   const sent = await expect(messagePath,{...send,body:{...send.body,senderId:outsider.id,
@@ -296,7 +300,7 @@ try {
 
   // Removing the account-wide send limit permits unbounded message/notice spam.
   // Use the real HTTP route; expire only synthetic buckets rather than sleeping.
-  db.exec('DELETE FROM rate_limit_buckets');
+  quotaDb.exec('DELETE FROM rate_limit_buckets');
   const limitedJob=fixture(),anotherJob=fixture();
   const limitedPath=`/jobs/${limitedJob}/messages`;
   const limitedSend={method:'POST',account:customer,body:{body:'Synthetic bounded job message.'}};
@@ -312,22 +316,23 @@ try {
   const blocked=await request(limitedPath,limitedSend);
   assert.equal(blocked.status,429,'The twenty-first send in one minute must be denied');
   assert.equal(blocked.data.error.code,'message_rate_limited'); checks++;
-  assert.deepEqual(conversationSnapshot(limitedJob),atLimit,'A throttled send must create no message, event, audit or notification'); checks++;
+  assert.deepEqual(businessEffects(conversationSnapshot(limitedJob)),businessEffects(atLimit),'A throttled send must create no message, event, audit or notification');
+  assert.equal(quotaDb.prepare('SELECT hits FROM rate_limit_buckets WHERE bucket_key=?').get(createHash('sha256').update('ecovibes:rate-limit:job-message:'+customer.id).digest('hex')).hits,21,'A rejected admission remains accounted'); checks++;
   const otherJobBefore=conversationSnapshot(anotherJob);
   await expect(`/jobs/${anotherJob}/messages`,limitedSend,429);
   await expect(`/jobs/${anotherJob}/messages`,{...limitedSend,body:{body:'Synthetic spoofed identity.',senderId:outsider.id,userId:outsider.id}},429);
-  assert.deepEqual(conversationSnapshot(anotherJob),otherJobBefore,'Changing jobs or claimed sender must not bypass the account allowance'); checks++;
+  assert.deepEqual(businessEffects(conversationSnapshot(anotherJob)),businessEffects(otherJobBefore),'Changing jobs or claimed sender must not bypass the account allowance'); checks++;
   await expect(limitedPath,{...limitedSend,account:provider});
   assert.equal(db.prepare('SELECT count(*) n FROM job_messages WHERE job_id=? AND sender_id=?').get(limitedJob,provider.id).n,1); checks++;
   const customerBucket=createHash('sha256').update(`ecovibes:rate-limit:job-message:${customer.id}`).digest('hex');
   const providerBucket=createHash('sha256').update(`ecovibes:rate-limit:job-message:${provider.id}`).digest('hex');
-  const providerBudget=db.prepare('SELECT * FROM rate_limit_buckets WHERE bucket_key=?').get(providerBucket);
+  const providerBudget=quotaDb.prepare('SELECT * FROM rate_limit_buckets WHERE bucket_key=?').get(providerBucket);
   assert.equal(providerBudget?.hits,1); checks++;
-  db.prepare('UPDATE rate_limit_buckets SET expires_at=? WHERE bucket_key=?').run('2000-01-01T00:00:00.000Z',customerBucket);
+  quotaDb.prepare('UPDATE rate_limit_buckets SET expires_at=? WHERE bucket_key=?').run('2000-01-01T00:00:00.000Z',customerBucket);
   await expect(`/jobs/${anotherJob}/messages`,limitedSend);
-  assert.equal(db.prepare('SELECT hits FROM rate_limit_buckets WHERE bucket_key=?').get(customerBucket).hits,1);
-  assert.deepEqual(db.prepare('SELECT * FROM rate_limit_buckets WHERE bucket_key=?').get(providerBucket),providerBudget); checks++;
-  db.prepare('UPDATE rate_limit_buckets SET hits=19 WHERE bucket_key=?').run(customerBucket);
+  assert.equal(quotaDb.prepare('SELECT hits FROM rate_limit_buckets WHERE bucket_key=?').get(customerBucket).hits,1);
+  assert.deepEqual(quotaDb.prepare('SELECT * FROM rate_limit_buckets WHERE bucket_key=?').get(providerBucket),providerBudget); checks++;
+  quotaDb.prepare('UPDATE rate_limit_buckets SET hits=19 WHERE bucket_key=?').run(customerBucket);
   const beforeShared=conversationSnapshot(limitedJob);
   const otherMessagesBefore=db.prepare('SELECT count(*) n FROM job_messages WHERE job_id=?').get(anotherJob).n;
   const shared=await Promise.all([request(limitedPath,limitedSend),request(`/jobs/${anotherJob}/messages`,limitedSend)]);
@@ -338,12 +343,13 @@ try {
   assert.equal(afterShared.events.length-beforeShared.events.length,1);
   assert.equal(afterShared.audit.length-beforeShared.audit.length,1);
   assert.equal(afterShared.notifications.length-beforeShared.notifications.length,1);
-  assert.equal(db.prepare('SELECT hits FROM rate_limit_buckets WHERE bucket_key=?').get(customerBucket).hits,20); checks++;
+  assert.equal(quotaDb.prepare('SELECT hits FROM rate_limit_buckets WHERE bucket_key=?').get(customerBucket).hits,21,'The accepted and rejected concurrent attempts are both durable'); checks++;
   await expect(limitedPath,limitedSend,429);
-  assert.deepEqual(conversationSnapshot(limitedJob),afterShared); checks++;
+  assert.deepEqual(businessEffects(conversationSnapshot(limitedJob)),businessEffects(afterShared));
+  assert.equal(quotaDb.prepare('SELECT hits FROM rate_limit_buckets WHERE bucket_key=?').get(customerBucket).hits,22,'A subsequent rejected send stays accounted'); checks++;
   console.log(`PASS: ${checks} job workflow checks. Isolated SQLite, synthetic fixtures, real HTTP routes. Hosted Postgres contention/Auth/MFA not covered.`);
 } finally {
-  db?.close(); child.kill('SIGTERM');
+  quotaDb?.close();db?.close(); child.kill('SIGTERM');
   await Promise.race([new Promise(done=>child.once('exit',done)),delay(3000)]);
   if(child.exitCode===null) child.kill('SIGKILL');
   await rm(temp,{recursive:true,force:true});

@@ -18,6 +18,7 @@ jobs:
       - run: npm ci --include=dev --ignore-scripts --no-audit --no-fund
       - run: npm audit --audit-level=high --ignore-scripts
       - run: npm run test:security
+      - run: node scripts/test-cross-spawn-safety.mjs
       - run: npm test -- --maxWorkers=1
       - run: npm run build
       - name: Verify canonical category contract and types
@@ -28,6 +29,10 @@ jobs:
       - run: NATIVE_HTTP_REPORT=work/m01-native/latest-http.json node scripts/test-m01-native.mjs
       - run: node scripts/test-m01-fallback.mjs work/m01-native/latest-http.json
       - run: node scripts/test-publication-review-policy.mjs
+      - name: Verify rejected admissions and immutable product retries
+        run: |
+          node scripts/test-native-admission.mjs
+          node scripts/test-native-idempotency.mjs
       - run: node scripts/test-m01-review.mjs work/m01-native/latest-http.json
       - run: npm run test:providers
       - run: node scripts/test-media-close.mjs
@@ -58,3 +63,24 @@ jobs:
           node scripts/test-message-receipts-postgres.mjs
           node scripts/test-job-tracking-postgres.mjs
           node scripts/test-m01-native-postgres.mjs
+          node scripts/test-admission-postgres.mjs
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: execution-safety-reports
+          path: |
+            work/native-admission/**/report.json
+            work/native-idempotency/**/report.json
+            work/execution-safety/**/report.json
+          retention-days: 7
+  windows-spawn-regression:
+    runs-on: windows-2025
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: '26.12.1'
+          cache: npm
+      - run: npm ci --include=dev --ignore-scripts --no-audit --no-fund
+      - run: node scripts/test-cross-spawn-safety.mjs

@@ -340,7 +340,7 @@ try {
 
   // Exhaust only selected durable buckets; the synthetic database is owned by
   // this test. This checks server enforcement without sending hundreds of calls.
-  const quotaDb = new DatabaseSync(resolve(temp, 'isolated.sqlite'));
+  const quotaDb = new DatabaseSync(resolve(temp, 'isolated.sqlite.limits.sqlite'));
   const day = new Date().toISOString().slice(0, 10);
   const seedBucket = (key, hits) => quotaDb.prepare('INSERT OR REPLACE INTO rate_limit_buckets(bucket_key,window_started_at,expires_at,hits) VALUES(?,?,?,?)').run(
     createHash('sha256').update(`ecovibes:rate-limit:${key}`).digest('hex'), new Date().toISOString(), new Date(Date.now() + 2 * 86400000).toISOString(), hits);

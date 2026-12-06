@@ -8,7 +8,7 @@ import {setTimeout as delay} from 'node:timers/promises';
 import {DatabaseSync} from 'node:sqlite';
 
 const temp=await mkdtemp(resolve(tmpdir(),'chale-work-')),dbPath=resolve(temp,'isolated.sqlite'),capture=resolve(temp,'provider.jsonl');
-let origin='',ready=false,exited=false,logs='',checks=0,db;
+let origin='',ready=false,exited=false,logs='',checks=0,db,quotaDb;
 const child=spawn(process.execPath,['--import','./scripts/chale-test-provider.mjs','server/index.mjs'],{
   cwd:new URL('..',import.meta.url),env:{PATH:process.env.PATH,TMPDIR:process.env.TMPDIR||'/tmp',NODE_ENV:'test',PORT:'0',
     ECOVIBES_DB_PATH:dbPath,DATABASE_URL:'',SUPABASE_URL:'',OPENAI_ENV_FILE:'',CHALE_PROVIDER:'disabled',AI_PROVIDER_KEY:'synthetic-chale-http-fixture',CHALE_SMOKE_CAPTURE:capture},
@@ -33,7 +33,7 @@ try {
   const owner=await signup('work.owner'),provider=await signup('work.provider'),other=await signup('work.other');
   const disabled=(await request('/ai/status')).data;assert.equal(disabled.configured,false);checks++;
   const empty=(await request('/ai/work-status',owner)).data;assert.deepEqual(empty.groups,[]);checks++;
-  db=new DatabaseSync(dbPath);const stamp=new Date().toISOString();
+  db=new DatabaseSync(dbPath);quotaDb=new DatabaseSync(dbPath+'.limits.sqlite');const stamp=new Date().toISOString();
   const seed=(customer,assigned,category,status)=>db.prepare('INSERT INTO jobs(id,customer_id,assigned_provider_id,category,title,description,area,budget_minor,status,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)')
     .run(randomUUID(),customer,assigned,category,'PRIVATE_WORK_TITLE','PRIVATE_WORK_NOTES','PRIVATE_WORK_AREA',4000,status,stamp,stamp);
   seed(owner.id,provider.id,'Plumbing','assigned');seed(owner.id,null,'Waste & Recycling','open');
@@ -54,7 +54,7 @@ try {
   // Seed only the disposable test limiter to check its boundary, without a burst.
   const {createHash}=await import('node:crypto');
   const key=createHash('sha256').update(`ecovibes:rate-limit:chale-work:${owner.id}`).digest('hex');
-  db.prepare('INSERT OR REPLACE INTO rate_limit_buckets(bucket_key,window_started_at,expires_at,hits) VALUES(?,?,?,?)').run(key,stamp,new Date(Date.now()+60000).toISOString(),29);
+  quotaDb.prepare('INSERT OR REPLACE INTO rate_limit_buckets(bucket_key,window_started_at,expires_at,hits) VALUES(?,?,?,?)').run(key,stamp,new Date(Date.now()+60000).toISOString(),29);
   await request('/ai/work-status',owner);await request('/ai/work-status',owner,undefined,429);
   await request('/ai/work-status',provider);
   db.prepare("UPDATE users SET status='suspended' WHERE id=?").run(provider.id);
@@ -63,7 +63,7 @@ try {
   let providerCapture='';try{providerCapture=await readFile(capture,'utf8');}catch(error){if(error.code!=='ENOENT')throw error;}
   assert.equal(providerCapture,'','Work status must not invoke or disclose anything to a model');checks++;
 } finally {
-  db?.close();if(!exited){const exit=new Promise(resolveExit=>child.once('exit',resolveExit));child.kill('SIGTERM');await Promise.race([exit,delay(2000)]);if(!exited){child.kill('SIGKILL');await exit;}}
+  quotaDb?.close();db?.close();if(!exited){const exit=new Promise(resolveExit=>child.once('exit',resolveExit));child.kill('SIGTERM');await Promise.race([exit,delay(2000)]);if(!exited){child.kill('SIGKILL');await exit;}}
   await rm(temp,{recursive:true,force:true});
 }
 console.log(`PASS: ${checks} Chale work-status HTTP checks. Synthetic accounts, isolated SQLite, inference disabled; no live model or production claim.`);

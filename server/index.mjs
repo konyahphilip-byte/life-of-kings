@@ -1,3 +1,5 @@
+import { createRateLimitStore } from './rate-limit-store.mjs';
+import { NATIVE_CREATE_SCHEMA, NATIVE_CREATE_VERSION } from './commerce/native-create-schema.mjs';
 import { NATIVE_REVIEW_SCHEMA, NATIVE_REVIEW_VERSION } from './commerce/review-schema.mjs';
 import { parseFounderScope } from './commerce/publication-review.mjs';
 import { createNativeStudio, PUBLIC_NATIVE_FROM } from "./commerce/native-studio.mjs";
@@ -65,14 +67,13 @@ if (isProduction && !postgresMode) {
   throw new Error("DATABASE_URL is required in production; refusing to start with local SQLite.");
 }
 const transactionClient = new AsyncLocalStorage();
-const pool = postgresMode
-  ? new Pool({
-      connectionString: process.env.DATABASE_URL,
-      ssl: { rejectUnauthorized: true },
-      max: Number(process.env.DB_POOL_MAX || 8),
-      idleTimeoutMillis: 30_000,
-    })
-  : null;
+const postgresConfig = postgresMode ? {
+  connectionString: process.env.DATABASE_URL,
+  ssl: { rejectUnauthorized: true },
+  max: Number(process.env.DB_POOL_MAX || 8),
+  idleTimeoutMillis: 30_000,
+} : null;
+const pool = postgresMode ? new Pool(postgresConfig) : null;
 if (postgresMode) {
   await pool.query("SELECT 1");
   const schema = await pool.query(
@@ -193,10 +194,11 @@ if (!postgresMode) {
   db.exec("CREATE UNIQUE INDEX IF NOT EXISTS products_source_external ON products(seller_id,source_type,source_external_id) WHERE source_external_id IS NOT NULL");
   db.exec(FRIENDS_SQLITE_SCHEMA);
   db.exec(DIRECT_MESSAGES_SQLITE_SCHEMA);
-  if(process.env.ECOVIBES_M01_ENABLED==="true")db.exec(NATIVE_STUDIO_SCHEMA+NATIVE_REVIEW_SCHEMA);
+  if(process.env.ECOVIBES_M01_ENABLED==="true")db.exec(NATIVE_STUDIO_SCHEMA+NATIVE_REVIEW_SCHEMA+NATIVE_CREATE_SCHEMA);
   db.exec(TRACKING_SQLITE_SCHEMA);
 }
 
+const admissionStore = await createRateLimitStore({dbPath,legacyDb:db,postgresConfig});
 const now = () => new Date().toISOString();
 const hash = (value) => createHash("sha256").update(value).digest("hex");
 async function restoreRefundOrder(refund) {
@@ -558,31 +560,13 @@ function originCheck(req) {
   );
 }
 async function rateLimit(key, maximum, windowMs, failure = {}) {
-  const startedAt = new Date().toISOString();
-  const expiresAt = new Date(Date.now() + windowMs).toISOString();
-  const bucketKey = hash(`ecovibes:rate-limit:${key}`);
-  const bucket = await q(
-    `INSERT INTO rate_limit_buckets(bucket_key,window_started_at,expires_at,hits)
-     VALUES(?,?,?,1)
-     ON CONFLICT(bucket_key) DO UPDATE SET
-       hits=CASE WHEN rate_limit_buckets.expires_at<=excluded.window_started_at THEN 1 ELSE rate_limit_buckets.hits+1 END,
-       window_started_at=CASE WHEN rate_limit_buckets.expires_at<=excluded.window_started_at THEN excluded.window_started_at ELSE rate_limit_buckets.window_started_at END,
-       expires_at=CASE WHEN rate_limit_buckets.expires_at<=excluded.window_started_at THEN excluded.expires_at ELSE rate_limit_buckets.expires_at END
-     RETURNING hits`,
-    bucketKey,
-    startedAt,
-    expiresAt,
-  );
-  assert(
-    Number(bucket?.hits || 0) <= maximum,
-    429,
-    failure.code || "rate_limited",
-    failure.message || "Too many attempts. Wait before trying again.",
-  );
+  return admissionStore.limit(key, maximum, windowMs, failure);
 }
 async function cleanupRateLimitBuckets() {
   const stamp = now();
-  await run("DELETE FROM rate_limit_buckets WHERE expires_at<=?", stamp);
+  await admissionStore.cleanup();
+  // Legacy SQLite counters are no longer authoritative, but retain their expiry cleanup.
+  if (!postgresMode) await run("DELETE FROM rate_limit_buckets WHERE expires_at<=?", stamp);
   await run("DELETE FROM sessions WHERE expires_at<=?", stamp);
   await run(
     "DELETE FROM recommendation_activity_signals WHERE created_at<=?",
@@ -1117,7 +1101,7 @@ const trackingAvailable=!postgresMode||Boolean(await q('SELECT 1 ok FROM public.
 const jobTracking=createJobTracking({q,run,transaction,assert,now,event,rateLimit,postgresMode,available:trackingAvailable,disabled:process.env.ECOVIBES_TRACKING_DISABLED==='true'});
 const nativeEnabled=process.env.ECOVIBES_M01_ENABLED==='true';
 const nativeTablePresent=postgresMode?Boolean((await q("SELECT to_regclass('public.m01_product_publication') name")).name):Boolean(await q("SELECT 1 ok FROM sqlite_master WHERE type='table' AND name='m01_product_publication'"));
-const nativeAvailable=nativeEnabled&&nativeTablePresent&&(!postgresMode||Boolean(await q('SELECT 1 ok FROM public.ecovibes_schema_version WHERE version=?',NATIVE_STUDIO_VERSION))&&Boolean(await q('SELECT 1 ok FROM public.ecovibes_schema_version WHERE version=?',NATIVE_REVIEW_VERSION)));
+const nativeAvailable=nativeEnabled&&nativeTablePresent&&(!postgresMode||Boolean(await q('SELECT 1 ok FROM public.ecovibes_schema_version WHERE version=?',NATIVE_STUDIO_VERSION))&&Boolean(await q('SELECT 1 ok FROM public.ecovibes_schema_version WHERE version=?',NATIVE_REVIEW_VERSION))&&Boolean(await q('SELECT 1 ok FROM public.ecovibes_schema_version WHERE version=?',NATIVE_CREATE_VERSION)));
 function nativePublicGuard(alias='p'){return nativeAvailable?' AND '+alias+'.id IN (SELECT p.id '+PUBLIC_NATIVE_FROM+') ':nativeTablePresent?' AND '+alias+'.id NOT IN (SELECT product_id FROM m01_product_publication) ':'';}
 const nativePhotos=nativeAvailable?await import('./commerce/native-photo.mjs'):null;
 const nativeStudio=createNativeStudio({q,all,run,transaction,assert,now,id,event,notify,rateLimit,postgresMode,available:nativeAvailable,enabled:nativeEnabled,requireStaff,storeMediaAsset,loadMediaAsset,removeMediaAsset,normalizePhoto:input=>nativePhotos.normalizeNativePhoto(input),founderReviewScope:parseFounderScope(process.env.ECOVIBES_M01_FOUNDER_REVIEW_SCOPE)});
@@ -3155,7 +3139,7 @@ async function route(ctx, req, res, method, path, body, query) {
         "This conversation is closed.",
       );
       const text = inputString(body.body, "Message", { max: 1000 });
-      // One allowance across conversations; failed sends roll it back too.
+      // One allowance across conversations; admission persists even if business writes fail.
       await rateLimit(`job-message:${ctx.user.id}`, 20, 60_000, {
         code: 'message_rate_limited',
         message: 'You have sent several messages quickly. Wait one minute before sending another.',
@@ -3393,6 +3377,6 @@ for (const signal of ["SIGINT", "SIGTERM"])
     clearInterval(trackingCleanup);
     clearInterval(rateLimitCleanup);
     server.close(() => {
-      Promise.resolve(postgresMode ? pool.end() : db.close()).finally(() => process.exit(0));
+      Promise.all([admissionStore.close(),postgresMode ? pool.end() : Promise.resolve(db.close())]).finally(() => process.exit(0));
     });
   });
